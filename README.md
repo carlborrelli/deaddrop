@@ -67,3 +67,4 @@ Restart the service after a value changes.
     host/deliver.py            delivery job (runs on the host, listens on nothing)
     host/credentials           helper command for the host
     instructions/CLAUDE.md     standing instructions for AI sessions
+    HANDOFF.md                 what to give the AI assistant on a server: install and use
