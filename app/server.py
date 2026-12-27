@@ -25,12 +25,12 @@ header{display:flex;justify-content:space-between;align-items:center;gap:12px;ma
 .dim{color:var(--dim);font-size:.9rem}.row{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,.9fr) minmax(0,1.4fr) auto;gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
 @media(max-width:640px){.row{grid-template-columns:1fr}}
 code{font:0.92em ui-monospace,monospace;overflow-wrap:anywhere}
-input[type=text],input[type=password]{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--text);font:inherit}
+select,input[type=text],input[type=password]{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--text);font:inherit}
 button{padding:8px 14px;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:#fff;font:inherit;cursor:pointer}
 @media(prefers-color-scheme:dark){button{color:#10141a}}
 button.plain{background:none;color:var(--dim);border-color:var(--line);padding:4px 10px;font-size:.85rem}
 .set{color:var(--ok)}.wait{color:var(--warn)}.failed{color:var(--bad)}.msg{border-left:4px solid var(--bad);padding:8px 12px;margin:0 0 16px;background:var(--card)}
-.inline{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}.inline input{flex:1;min-width:140px}
+.inline{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}.inline input,.inline select{flex:1;min-width:140px}
 form.narrow{max-width:380px}label{display:block;margin:12px 0 4px}
 """
 
@@ -143,10 +143,11 @@ class H(BaseHTTPRequestHandler):
     def api_request(self, c):
         try:
             d = json.loads(self.body())
-            added = common.request_names(c, d.get("service"), list(d.get("names") or []), d.get("container"), self.client())
+            added = common.request_names(c, d.get("service"), list(d.get("names") or []), d.get("container"), self.client(), self.client())
+            target = c.execute("SELECT container FROM services WHERE name=?", (d["service"],)).fetchone()["container"]
         except (ValueError, TypeError, AttributeError) as e:
             return self.api(400, {"error": str(e)})
-        self.api(200, {"service": d["service"], "added": added,
+        self.api(200, {"service": d["service"], "added": added, "container": target or "not chosen yet",
                        "next": "ask the person to sign in to this site and enter the values"})
 
     # ---- accounts
@@ -209,8 +210,9 @@ class H(BaseHTTPRequestHandler):
             return "no such service"
         if act == "container":
             h = f.get("container", "").strip()
-            if not common.HOST_RE.match(h):
-                return "container must be a container hostname"
+            known = common.known_containers(c)
+            if not common.HOST_RE.match(h) or (known and h not in known):
+                return "choose one of the running containers"
             c.execute("UPDATE services SET container=? WHERE name=?", (h, svc)); c.commit()
         elif act == "save":
             new = f.get("new_name", "").strip().upper()
@@ -222,6 +224,8 @@ class H(BaseHTTPRequestHandler):
             todo = [(k[2:], v) for k, v in f.items() if k.startswith("v_") and v]
             if new and f.get("new_value"):
                 todo.append((new, f["new_value"]))
+            if todo and not c.execute("SELECT container FROM services WHERE name=?", (svc,)).fetchone()["container"]:
+                return f"{svc}: choose the container it runs in first"
             for name, value in todo:
                 if not c.execute("SELECT 1 FROM names WHERE service=? AND name=?", (svc, name)).fetchone():
                     continue
@@ -254,6 +258,18 @@ class H(BaseHTTPRequestHandler):
         out.append('<p class="dim">Type a value and press Save. It is delivered to the service\'s own file on its '
                    'container and then forgotten here. Values are never shown again; to change one, enter it again.</p>')
         busy = False
+        known = list(common.known_containers(c))
+
+        def picker(current, label):
+            if not known:  # the host has not reported yet: fall back to typing the name
+                return (f'<input type="text" name="container" value="{html.escape(current)}" '
+                        f'placeholder="container hostname" aria-label="{label}">')
+            opts = ['<option value="">choose a container…</option>'] if current not in known else []
+            if current and current not in known:
+                opts.append(f'<option value="{html.escape(current)}" selected>{html.escape(current)} (not running)</option>')
+            opts += [f'<option value="{html.escape(h)}"{" selected" if h == current else ""}>{html.escape(h)}</option>' for h in known]
+            return f'<select name="container" aria-label="{label}" required>{"".join(opts)}</select>'
+
         for sv in c.execute("SELECT * FROM services ORDER BY name").fetchall():
             n = html.escape(sv["name"])
             rows = []
@@ -274,18 +290,20 @@ class H(BaseHTTPRequestHandler):
                      if not rows else "")
             out.append(
                 f'<section class="card"><header style="margin-bottom:8px"><h2>{n}</h2>{empty}</header>'
-                f'<p class="dim">Delivered to <code>/etc/{n}/credentials.env</code> on container '
-                f'<code>{html.escape(sv["container"])}</code>{by}</p>{"".join(rows)}'
+                + (f'<p class="dim">Delivered to <code>/etc/{n}/credentials.env</code> on container '
+                   f'<code>{html.escape(sv["container"])}</code>{by}</p>' if sv["container"] else
+                   f'<p class="failed">Choose the container this service runs in, below, before entering values.{by}</p>')
+                + f'{"".join(rows)}'
                 f'<form id="save-{n}" method="post" action="/service/{n}/save" autocomplete="off">{csrf}'
                 f'<div class="inline"><input type="text" name="new_name" placeholder="ADD_A_NAME" aria-label="New name" autocapitalize="characters">'
                 f'<input type="password" name="new_value" placeholder="its value (optional)" aria-label="Value for the new name" autocomplete="off">'
                 f'<button>Save</button></div></form>'
                 f'<form method="post" action="/service/{n}/container">{csrf}<div class="inline">'
-                f'<span class="dim">Container:</span><input type="text" name="container" value="{html.escape(sv["container"])}" aria-label="Container hostname">'
+                f'<span class="dim">Container:</span>{picker(sv["container"], "Container for " + n)}'
                 f'<button class="plain">Change</button></div></form></section>')
         out.append(f'<section class="card"><h2>Add a service</h2><form method="post" action="/service/add">{csrf}'
                    f'<div class="inline"><input type="text" name="service" placeholder="service name, e.g. my-app" aria-label="Service name" required>'
-                   f'<input type="text" name="container" placeholder="container hostname (default: same)" aria-label="Container hostname">'
+                   f'{picker("", "Container the service runs in")}'
                    f'<button>Add</button></div></form></section>')
         if busy:
             out.append('<p class="dim">Waiting for the Proxmox host to deliver. If this does not clear within a few '

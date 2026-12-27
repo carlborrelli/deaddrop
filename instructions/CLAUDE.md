@@ -11,10 +11,10 @@ Read by every AI session on this server. Keep it to one page; detail belongs in 
   `EnvironmentFile=/etc/<service>/credentials.env`). Credentials are stored nowhere else:
   not in code, not in git, not in logs.
 - When a service needs a credential:
-  1. Register the names. On the Proxmox host: `credentials request <service> NAME [NAME...]`
-     (add `--container <hostname>` if the container is not named after the service).
-     From inside a container: `curl -sk https://<credentials-site>/api/request -d
-     '{"service":"<service>","names":["NAME"]}'`.
+  1. Register the names. From inside the project's container (the site assumes the
+     service runs in the container the request came from): `curl -sk
+     https://<credentials-site>/api/request -d '{"service":"<service>","names":["NAME"]}'`.
+     On the Proxmox host: `credentials request <service> NAME [NAME...]`.
   2. Tell the owner the website address (`credentials url`) and which names to fill in.
      They sign in and type the values there.
   3. Confirm with `credentials status <service>` (or `/api/status/<service>`), which shows

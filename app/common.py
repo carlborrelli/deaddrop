@@ -50,17 +50,33 @@ def db():
     CREATE TABLE IF NOT EXISTS services(name TEXT PRIMARY KEY, container TEXT, created INTEGER, requested_by TEXT);
     CREATE TABLE IF NOT EXISTS names(service TEXT, name TEXT, status TEXT, detail TEXT, item TEXT,
         in_file INTEGER DEFAULT 0, updated INTEGER, PRIMARY KEY(service, name));
+    CREATE TABLE IF NOT EXISTS containers(hostname TEXT PRIMARY KEY, ips TEXT);
     """)
     return c
 
 
-def request_names(c, service, names, container=None, source="unknown"):
+def known_containers(c):
+    """Running containers as last reported by the Proxmox host: {hostname: [addresses]}."""
+    return {r["hostname"]: json.loads(r["ips"]) for r in c.execute("SELECT * FROM containers ORDER BY hostname")}
+
+
+def guess_container(c, service, source_ip=None):
+    """The container a request came from, else one named after the service, else unknown ('')."""
+    known = known_containers(c)
+    for host, ips in known.items():
+        if source_ip and source_ip in ips:
+            return host
+    return service if service in known else ""
+
+
+def request_names(c, service, names, container=None, source="unknown", source_ip=None):
     """Register that a service needs these names. Adds; never reads or changes a value."""
     if not SERVICE_RE.match(service or ""):
         raise ValueError("service names are lowercase letters, digits and dashes")
-    container = container or service
-    if not HOST_RE.match(container):
+    if container and not HOST_RE.match(container):
         raise ValueError("container must be a container hostname")
+    if not container:
+        container = guess_container(c, service, source_ip)
     for n in names:
         p = name_problem(n)
         if p:

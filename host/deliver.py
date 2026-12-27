@@ -46,6 +46,19 @@ def containers():
     return found
 
 
+def report_containers(cts, site_id, site_name):
+    """Tell the site which containers are running and their addresses, so it can offer a list
+    and default a request to the container it came from."""
+    out = {}
+    for host, ids in cts.items():
+        if host == site_name or len(ids) != 1:
+            continue
+        r = subprocess.run(["lxc-info", "-n", ids[0], "-iH"], capture_output=True, text=True)
+        out[host] = r.stdout.split()
+    subprocess.run(["pct", "exec", site_id, "--"] + SITE + ["containers"], input=json.dumps(out),
+                   capture_output=True, text=True)
+
+
 def env_line(name, value):
     """One line that systemd's EnvironmentFile and a shell 'source' both read back exactly."""
     if "'" not in value:
@@ -85,7 +98,8 @@ def main():
             ids = cts.get(site_name, [])
             if len(ids) != 1:
                 time.sleep(15); continue
-            r = subprocess.run(["pct", "exec", ids[0], "--"] + SITE + ["wait", "240"], capture_output=True, text=True)
+            report_containers(cts, ids[0], site_name)
+            r = subprocess.run(["pct", "exec", ids[0], "--"] + SITE + ["wait", "60"], capture_output=True, text=True)
             lines = r.stdout.splitlines()
             if lines:
                 cts = containers()

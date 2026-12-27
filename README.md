@@ -33,7 +33,9 @@ To make every AI session on the server follow the rules, copy `instructions/CLAU
     credentials status my-app
     credentials url
 
-From inside a container, with no login (it can add names and see status, never values):
+From inside a container, with no login (it can add names and see status, never values).
+The service is assumed to run in the container the request came from, so there is nothing
+to choose:
 
     curl -sk https://<site>/api/request -d '{"service":"my-app","names":["API_PASSWORD"]}'
     curl -sk https://<site>/api/status/my-app
