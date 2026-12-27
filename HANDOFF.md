@@ -1,104 +1,123 @@
-# Handoff: set up and use Dead Drop on this Proxmox server
+# Handoff: Dead Drop (version 2)
 
-For the AI assistant on a Proxmox server. Dead Drop is a small website where the server's
-owner types passwords, tokens and API keys, so they are never typed into an AI
-conversation. You register the names a service needs; the owner types the values; the
-values are delivered into a file in the service's container; you never see them.
+For the AI assistant on a server. Dead Drop lets the owner type passwords, tokens and keys
+straight into the machine that needs them, so they are never typed into an AI conversation.
 
-Nothing here refers to any other server. Everything runs on this one.
+**This replaces the earlier design.** Version 1 had a shared website in a `credentials`
+container and a delivery job on the Proxmox host. Version 2 has neither: each machine opens
+its own page for a few minutes when a credential is needed, then closes it. There is no
+account, nothing central and nothing left running. If version 1 is installed here, see
+"Moving from version 1" at the end.
 
-## Part 1: install it (once, on the Proxmox host, as root)
+Nothing here refers to any other server.
 
-    git clone https://github.com/carlborrelli/deaddrop.git
-    cd deaddrop && ./install.sh
+## Install
 
-This creates a small container called `credentials` and a delivery job on the host. If a
-container with that name already exists, pass `--name <other-name>`.
+Dead Drop is installed on each machine where a project lives.
 
-The installer prints the website address. Tell the owner to open it, accept the one-time
-certificate warning, and create the account straight away: the first visitor becomes the
-administrator. You can print the address again at any time with:
+From the Proxmox host, into chosen containers (or `--all` for every running one):
 
-    credentials url
+    git clone https://github.com/carlborrelli/deaddrop.git && cd deaddrop
+    ./install-proxmox.sh <container id> [<container id> ...]
 
-Wherever this document says `SITE`, use that address (it looks like `https://<address>`).
-When you pass these instructions to an AI working inside a container, replace `SITE` with
-the real address first: it cannot run `credentials url` itself.
+Or from inside a container or virtual machine, as root:
 
-## Part 2: the rule, for every AI on this server
+    curl -fsSL https://raw.githubusercontent.com/carlborrelli/deaddrop/main/install.sh | bash
+
+It installs one file, `/usr/local/bin/deaddrop`, and a sudo rule so that a non-root user on
+that machine can open the page, list names and close it.
+
+## The rule, for every AI on this server
 
 - Do not ask the owner to type a credential into a conversation, and do not read, print or
   copy a credential's value. Refer to credentials by name only.
-- When a project needs a credential, follow the four steps below.
+- When a project needs a credential, follow these steps on the machine where it runs.
 
-### Step 1: register the names
+### 1. Open the page
 
-From inside the project's container (no login needed):
+    deaddrop open SERVICE FIRST_NAME SECOND_NAME
+    deaddrop open SERVICE file:session.json        (for a file, such as a saved sign-in)
 
-    curl -sk SITE/api/request -d '{"service":"SERVICE","names":["FIRST_NAME","SECOND_NAME"]}'
+- `SERVICE`: lowercase letters, digits and dashes, 2 to 31 characters. **Name it after the
+  Unix user the service runs as.** That user's group can then read the result.
+- Names: capital letters, digits and underscores, starting with a letter. System names such
+  as `PATH`, `HOME`, `LD_*`, `PYTHON*`, `NODE_*` are refused.
+- It refuses if you, the caller, belong to the service's group, because you could then read
+  what is typed. The service must run as its own user, separate from the user doing the
+  project work. If that user does not exist yet, creating it is a job for root.
+- With no names (`deaddrop open SERVICE`) the page offers what the service already has, so
+  the owner can change a value.
 
-Or on the Proxmox host:
+### 2. Give the owner the link
 
-    credentials request SERVICE FIRST_NAME SECOND_NAME
+The command prints a link like `https://<address>:8444/<code>/`. Say:
 
-- `SERVICE`: a short name for the project, lowercase letters, digits and dashes (2 to 31
-  characters). If the service runs as its own Unix user, use that user's name: the file is
-  then readable by that user's group.
-- Names: capital letters, digits and underscores, starting with a letter, for example
-  `API_TOKEN`. System names such as `PATH`, `HOME`, `LD_*`, `PYTHON*`, `NODE_*` are refused.
-- A request made from inside a container is assigned to that container; it cannot choose
-  another. A request from the host is matched to a container named after the service. If
-  the reply or the page says the container is not chosen yet, ask the owner to pick it on
-  the page.
-- `-k` is needed because the site uses its own local certificate.
+> Open this link, accept the one-time certificate warning, type the values for FIRST_NAME
+> and SECOND_NAME, and press Save.
 
-### Step 2: tell the owner
+Do not ask to be told the values. The owner must be on the same network as the machine (or
+its VPN). The page closes once everything is saved, or after 15 minutes; if it has closed,
+run the command again for a new link.
 
-> Go to SITE, sign in, and under **SERVICE** enter values for FIRST_NAME and SECOND_NAME,
-> then press Save.
+### 3. Confirm, without seeing values
 
-Do not ask to be told the values.
+    deaddrop status SERVICE
 
-### Step 3: confirm, without seeing values
+It lists the names and files that are set, never a value.
 
-    curl -sk SITE/api/status/SERVICE        (or on the host: credentials status SERVICE)
+### 4. Use them
 
-Each name shows `requested` (not entered yet), `delivering`, `set` or `failed`. It never
-shows a value. Continue when everything needed is `set`.
-
-### Step 4: use them
-
-The values are in `/etc/SERVICE/credentials.env` inside the service's container, one
-`NAME='value'` per line.
-
-- For a systemd service, add `EnvironmentFile=/etc/SERVICE/credentials.env` to the unit and
-  restart it. systemd reads the file itself, so this works whatever user the service runs as.
-- For anything else, load the file into the program's environment at startup (in a shell:
-  `set -a; . /etc/SERVICE/credentials.env; set +a`), run by a user allowed to read it.
-- The file is owned by root. If a Unix group named `SERVICE` exists in the container, that
-  group can read it; otherwise only root can. An AI working as a non-root user cannot read
-  it, and that is intended.
+- Values: `/etc/SERVICE/credentials.env`, one `NAME='value'` per line. Files:
+  `/etc/SERVICE/files/<filename>`.
+- For a systemd service add `EnvironmentFile=/etc/SERVICE/credentials.env` and restart it.
+  Otherwise load the file into the program's environment at startup, as a user allowed to
+  read it.
+- Owned by root; readable by the group named `SERVICE` if it exists, otherwise by root only.
+  A non-root AI cannot read them. That is intended.
 - Restart the service after a value changes.
-- Never `cat` the file or run anything whose output would include a value.
+- Never `cat` these files or run anything whose output would include a value.
+- Removing a credential is a root command: `deaddrop remove SERVICE NAME`. Ask the owner first.
 
 ## Credentials a project already has
 
-If a project already keeps credentials somewhere (a `.env` file, a config file, the code),
-do not move them yourself. Tell the owner which names exist and where, register the same
-names, and let them re-enter the values. Once the service works from the new file, remove
-the old copies and make sure none are in git. Recommend changing any credential that has
-been typed into a chat.
+If a project keeps credentials somewhere else (a `.env` file, a config file, the code), do
+not move them yourself. Tell the owner which names exist and where, open the page for the
+same names, and let them re-enter the values. Once the service works from the new file,
+remove the old copies and make sure none are in git. Recommend changing any credential
+that has been typed into a chat.
 
 ## Limits
 
-- Values are a single line, up to 8,000 characters. For a multi-line key or a file, stop
-  and ask the owner.
-- The site is reachable on the local network only. Reserve the container's address on the
-  router so it does not change.
-- Root on the Proxmox host can read every credential file. Dead Drop keeps credentials out
+- Values are a single line, up to 8,000 characters. Anything longer or multi-line is a
+  `file:` item, up to 5 MB.
+- An AI running as root on the machine can read the files. Dead Drop keeps credentials out
   of conversations; it is not a vault.
 - If you see a credential by accident, stop, tell the owner which one, and recommend
   changing it.
 
 To make these rules standing instructions for Claude Code, copy `instructions/CLAUDE.md`
-from the repository to `~/.claude/CLAUDE.md`.
+from the repository to `~/.claude/CLAUDE.md`, and give each project's AI the steps above.
+
+## Moving from version 1
+
+If this server has the `credentials` container and the host job from version 1:
+
+1. Install version 2 into each project container (see Install).
+2. Credentials already delivered stay where they are and stay valid: version 2 uses the
+   same file, `/etc/SERVICE/credentials.env`, in the same format. Check with
+   `deaddrop status` inside the container.
+3. Replace the instructions you gave each project's AI (the steps that used
+   `SITE/api/request` and the shared website) with the steps above. Remove the old site
+   address everywhere it was written down.
+4. Remove the host job, on the Proxmox host as root:
+
+       systemctl disable --now credentials-deliver
+       rm -f /etc/systemd/system/credentials-deliver.service /usr/local/bin/credentials /etc/proxmox-credentials.conf
+       rm -rf /usr/local/lib/proxmox-credentials
+       systemctl daemon-reload
+
+5. The `credentials` container holds no credential values, only names. Ask the owner
+   before destroying it, then stop and destroy it.
+6. Test with a made-up value: open the page from a project container as its non-root user,
+   save a fake value through the link, confirm `deaddrop status` lists it and that the
+   non-root user cannot read the file, then remove it as root.

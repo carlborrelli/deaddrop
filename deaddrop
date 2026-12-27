@@ -1,0 +1,513 @@
+#!/usr/bin/python3 -I
+"""Dead Drop: a page that opens for a few minutes so a person can type credentials
+straight into this machine, without typing them into an AI conversation.
+
+  deaddrop open SERVICE [NAME ...] [file:FILENAME ...]
+        Open the page for these items and print its link. With no items, the page offers
+        the ones the service already has, so they can be changed.
+  deaddrop status [SERVICE]     Which names and files are set. Never shows a value.
+  deaddrop close                Close the page now.
+  deaddrop remove SERVICE NAME|file:FILENAME     Delete one item (root only).
+
+Values go to /etc/SERVICE/credentials.env (one NAME='value' per line) and files to
+/etc/SERVICE/files/FILENAME. Both are readable by root and by the Unix group named
+SERVICE, if there is one. The page runs as root and closes by itself.
+
+One file, standard library only, no JavaScript. Run by root, or by any user through the
+sudo rule the installer adds (open, status and close only).
+"""
+import grp, html, os, pwd, re, secrets, signal, socket, ssl, stat, subprocess, sys, syslog, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SELF = "/usr/local/bin/deaddrop"
+STATE = "/var/lib/deaddrop"
+PIDFILE = "/run/deaddrop.pid"
+PORT = 8444
+OPEN_MINUTES = 15
+MAX_VALUE = 8192
+MAX_FILE = 5 * 1024 * 1024
+MAX_BODY = 12 * 1024 * 1024
+
+SERVICE_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Names that change how a program runs rather than what it knows.
+BAD_PREFIX = ("LD_", "PYTHON", "NODE_", "PERL", "RUBY", "BASH_", "DYLD_", "GIT_", "JAVA_")
+BAD_NAMES = {"PATH", "HOME", "SHELL", "ENV", "IFS", "USER", "LOGNAME", "PWD", "TMPDIR", "HOSTALIASES"}
+
+
+def die(msg, code=2):
+    print(f"deaddrop: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- where things go
+
+def caller():
+    """The user who asked, when started through sudo; None when root ran it directly."""
+    u = os.environ.get("SUDO_USER")
+    return u if u and u != "root" else None
+
+
+def target(service):
+    """(directory, group name or None, gid) for a service, refusing unsafe arrangements."""
+    if not SERVICE_RE.match(service or ""):
+        die("the service name must be 2 to 31 lowercase letters, digits or dashes, starting with a letter")
+    d = os.path.join("/etc", service)
+    try:
+        g = grp.getgrnam(service)
+        group, gid = service, g.gr_gid
+    except KeyError:
+        g, group, gid = None, None, 0
+    who = caller()
+    if who and g:
+        try:
+            pw = pwd.getpwnam(who)
+        except KeyError:
+            die("cannot identify the calling user")
+        if pw.pw_gid == gid or who in g.gr_mem:
+            die(f"user '{who}' is in group '{service}' and could read what is typed. "
+                f"Run the service as its own user, separate from the one doing the work, and name the service after it.")
+    if os.path.lexists(d):
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            die(f"{d} must be a directory owned by root and not writable by anyone else")
+    return d, group, gid
+
+
+def ensure_dir(path, gid, group):
+    if not os.path.isdir(path):
+        os.mkdir(path, 0o750 if group else 0o700)
+        os.chown(path, 0, gid)
+        os.chmod(path, 0o750 if group else 0o700)
+
+
+def write_atomic(path, data, gid, group):
+    tmp = f"{path}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chown(tmp, 0, gid)
+    os.chmod(tmp, 0o640 if group else 0o600)
+    os.rename(tmp, path)
+
+
+def env_path(d):
+    return os.path.join(d, "credentials.env")
+
+
+def env_lines(d):
+    try:
+        with open(env_path(d), "rb") as f:
+            return f.read().decode("utf-8", "surrogateescape").splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def env_line(name, value):
+    """One line that systemd's EnvironmentFile and a shell 'source' both read back exactly."""
+    if "'" not in value:
+        return f"{name}='{value}'"
+    for ch in ("\\", '"', "$", "`"):
+        value = value.replace(ch, "\\" + ch)
+    return f'{name}="{value}"'
+
+
+def set_value(service, name, value):
+    d, group, gid = target(service)
+    ensure_dir(d, gid, group)
+    lines = [l for l in env_lines(d) if not l.startswith(name + "=")] + [env_line(name, value)]
+    write_atomic(env_path(d), ("\n".join(lines) + "\n").encode("utf-8", "surrogateescape"), gid, group)
+    syslog.syslog(f"set {service}/{name}")
+
+
+def set_file(service, name, data):
+    d, group, gid = target(service)
+    ensure_dir(d, gid, group)
+    ensure_dir(os.path.join(d, "files"), gid, group)
+    write_atomic(os.path.join(d, "files", name), data, gid, group)
+    syslog.syslog(f"set {service}/file:{name}")
+
+
+def existing(service):
+    """Items a service already has: [('value', NAME), ...] + [('file', FILENAME), ...]. Names only."""
+    d = os.path.join("/etc", service)
+    out = [("value", l.split("=", 1)[0]) for l in env_lines(d) if NAME_RE.match(l.split("=", 1)[0])]
+    try:
+        out += [("file", f) for f in sorted(os.listdir(os.path.join(d, "files"))) if FILE_RE.match(f)]
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    return out
+
+
+def parse_item(arg):
+    if arg.startswith("file:"):
+        if not FILE_RE.match(arg[5:]):
+            die(f"{arg}: file names are letters, digits, dots, dashes and underscores")
+        return ("file", arg[5:])
+    if not NAME_RE.match(arg):
+        die(f"{arg}: names are capital letters, digits and underscores, starting with a letter (files: file:NAME)")
+    if arg in BAD_NAMES or arg.startswith(BAD_PREFIX):
+        die(f"{arg}: that name is reserved by the system")
+    return ("value", arg)
+
+
+# ---------------------------------------------------------------- the page
+
+CSS = """
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--line:#d9dde3;--text:#1c2430;--dim:#5d6878;--ok:#1a7f4b;--warn:#a15c00;--bad:#b3261e;--accent:#2457c5;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1d2128;--line:#343a44;--text:#e6e9ee;--dim:#9aa4b2;--ok:#5bd28f;--warn:#f0b35a;--bad:#ff8a80;--accent:#8fb0ff;--on:#10141a}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}
+main{max-width:720px;margin:0 auto;padding:28px 16px 64px}h1{font-size:1.4rem;margin:0 0 4px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:4px 16px 16px;margin:16px 0}
+.dim{color:var(--dim);font-size:.9rem}.item{padding:14px 0;border-bottom:1px solid var(--line)}
+.item label{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:6px}
+code{font:.92em ui-monospace,monospace;overflow-wrap:anywhere}
+input[type=password],textarea{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--text);font:inherit}
+textarea{font:.85rem ui-monospace,monospace;margin-top:6px}input[type=file]{font:inherit;max-width:100%}
+button{padding:9px 16px;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:var(--on);font:inherit;cursor:pointer}
+button.plain{background:none;color:var(--dim);border-color:var(--line)}
+.ok{color:var(--ok)}.wait{color:var(--warn)}.msg{border-left:4px solid var(--bad);padding:8px 12px;margin:12px 0;background:var(--card)}
+.bar{display:flex;gap:10px;justify-content:space-between;flex-wrap:wrap;margin-top:16px}
+"""
+
+
+def page(body):
+    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>Dead Drop</title>'
+            f'<style>{CSS}</style></head><body><main>{body}</main></body></html>').encode()
+
+
+def parse_multipart(ctype, body):
+    """{field: (filename or None, bytes)} from a multipart/form-data body."""
+    m = re.search(r'boundary="?([^";]+)"?', ctype or "")
+    if not m:
+        raise ValueError("not a form")
+    out = {}
+    for part in body.split(b"--" + m.group(1).encode())[1:]:
+        if part.startswith(b"--"):
+            break
+        head, sep, data = part.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        head = head.decode("utf-8", "replace")
+        name = re.search(r'[;\s]name="([^"]*)"', head)
+        fname = re.search(r'filename="([^"]*)"', head)
+        if name:
+            out[name.group(1)] = (fname.group(1) if fname else None, data)
+    return out
+
+
+class Drop:
+    """What this one opening of the page is for."""
+    def __init__(self, service, items, token):
+        self.service, self.items, self.token = service, items, token
+        self.saved, self.errors = set(), []
+        self.closing = threading.Event()
+        self.deadline = time.time() + OPEN_MINUTES * 60
+        self.lock = threading.Lock()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version, sys_version, drop = "deaddrop", "", None
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, body, extra=()):
+        self.send_response(code)
+        for k, v in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(body))),
+                     ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"),
+                     ("X-Content-Type-Options", "nosniff"),
+                     ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                                                 "frame-ancestors 'none'; base-uri 'none'")) + tuple(extra):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def route(self):
+        """The path below the secret link, or None if the link is wrong."""
+        parts = self.path.split("?")[0].strip("/").split("/")
+        if not secrets.compare_digest(parts[0].encode(), self.drop.token.encode()):
+            self.reply(404, page("<h1>Dead Drop</h1><p>This link is not valid. Ask for a new one.</p>"))
+            return None
+        return "/".join(parts[1:])
+
+    def do_GET(self):
+        r = self.route()
+        if r is None:
+            return
+        if r:
+            return self.reply(303, b"", (("Location", f"/{self.drop.token}/"),))
+        self.reply(200, self.form())
+
+    def do_POST(self):
+        r = self.route()
+        if r is None:
+            return
+        d = self.drop
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > MAX_BODY:
+                raise ValueError("too large")
+            fields = parse_multipart(self.headers.get("Content-Type"), self.rfile.read(n))
+        except Exception:
+            return self.reply(400, page("<h1>Dead Drop</h1><p>That could not be read. Go back and try again.</p>"))
+        if r == "save":
+            with d.lock:
+                d.errors = self.save(fields)
+                d.deadline = max(d.deadline, time.time() + 300)
+        done = r == "close" or (r == "save" and not d.errors and all(i in d.saved for i in d.items))
+        if done:
+            saved = ", ".join(html.escape(n) for _, n in d.items if (_, n) in d.saved) or "nothing"
+            self.reply(200, page(f'<h1>Dead Drop</h1><div class="card"><p class="ok">Saved: {saved}.</p>'
+                                 f'<p>This page is now closed. You can close the tab and go back to your conversation.</p></div>'))
+            d.closing.set()
+        else:
+            self.reply(303, b"", (("Location", f"/{d.token}/"),))
+
+    def save(self, fields):
+        d, errors = self.drop, []
+        for kind, name in d.items:
+            fname, data = fields.get(("v_" if kind == "value" else "f_") + name, (None, b""))
+            if kind == "file" and not data:
+                data = fields.get("t_" + name, (None, b""))[1].replace(b"\r\n", b"\n")
+                if data and not data.endswith(b"\n"):
+                    data += b"\n"
+            if not data:
+                continue
+            try:
+                if kind == "value":
+                    value = data.decode("utf-8")
+                    if len(value) > MAX_VALUE or any(c in value for c in "\n\r\0"):
+                        raise ValueError("must be a single line of at most 8,000 characters; use a file item for more")
+                    set_value(d.service, name, value)
+                else:
+                    if len(data) > MAX_FILE:
+                        raise ValueError("is larger than 5 MB")
+                    set_file(d.service, name, data)
+                d.saved.add((kind, name))
+            except ValueError as e:
+                errors.append(f"{name} {e}")
+            except UnicodeDecodeError:
+                errors.append(f"{name} is not readable text")
+            except SystemExit:
+                errors.append(f"{name} could not be saved")
+        return errors
+
+    def form(self):
+        d = self.drop
+        have = set(existing(d.service))
+        _, group, _ = target(d.service)
+        rows = []
+        for kind, name in d.items:
+            n = html.escape(name)
+            state = ('<span class="ok">Saved just now</span>' if (kind, name) in d.saved else
+                     '<span class="dim">Already set; type to replace</span>' if (kind, name) in have else
+                     '<span class="wait">Not set</span>')
+            if kind == "value":
+                field = f'<input id="v_{n}" type="password" name="v_{n}" autocomplete="off">'
+                label = f'<label for="v_{n}"><code>{n}</code>{state}</label>'
+            else:
+                field = (f'<input id="f_{n}" type="file" name="f_{n}">'
+                         f'<textarea name="t_{n}" rows="3" placeholder="or paste the contents here" aria-label="Contents of {n}" '
+                         f'autocomplete="off" spellcheck="false"></textarea>')
+                label = f'<label for="f_{n}"><span>File <code>{n}</code></span>{state}</label>'
+            rows.append(f'<div class="item">{label}{field}</div>')
+        errs = "".join(f'<p class="msg">{html.escape(e)}</p>' for e in d.errors)
+        mins = max(1, int((d.deadline - time.time()) / 60))
+        who = f"root and the group <code>{html.escape(group)}</code>" if group else "root only"
+        t = d.token
+        return page(
+            f'<h1>Dead Drop</h1><p class="dim">Credentials for <strong>{html.escape(d.service)}</strong> on '
+            f'<strong>{html.escape(socket.gethostname())}</strong>. What you type is saved on that machine, readable by {who}, '
+            f'and is never shown again. Leave a box empty to keep what is there.</p>{errs}'
+            f'<form method="post" action="/{t}/save" enctype="multipart/form-data" autocomplete="off">'
+            f'<div class="card">{"".join(rows)}</div><div class="bar"><button>Save</button></div></form>'
+            f'<form method="post" action="/{t}/close" enctype="multipart/form-data"><div class="bar">'
+            f'<span class="dim">Closes by itself in about {mins} minute{"s" if mins != 1 else ""}.</span>'
+            f'<button class="plain">Close without saving more</button></div></form>')
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    ctx = None
+
+    def finish_request(self, request, client_address):
+        # TLS handshake in the request's own thread, so a stalled client cannot block the page.
+        request.settimeout(30)
+        try:
+            tls = self.ctx.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError):
+            return
+        try:
+            self.RequestHandlerClass(tls, client_address, self)
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- commands
+
+def my_address():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))  # no packet is sent; this only asks which address would be used
+        return s.getsockname()[0]
+    except OSError:
+        return socket.gethostname()
+    finally:
+        s.close()
+
+
+def certificate(addr):
+    cert, key = os.path.join(STATE, "cert.pem"), os.path.join(STATE, "key.pem")
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    fresh = os.path.exists(cert) and os.path.exists(key) and time.time() - os.path.getmtime(cert) < 700 * 86400
+    if not fresh:
+        host = socket.gethostname()
+        san = f"subjectAltName=DNS:{host}" + (f",IP:{addr}" if re.match(r"^[0-9.]+$", addr) else "")
+        r = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
+                            "-days", "825", "-subj", f"/CN=deaddrop {host}", "-addext", san],
+                           capture_output=True, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+        if r.returncode != 0:
+            die("could not create the page's certificate (is openssl installed?)", 1)
+        os.chmod(key, 0o600)
+    return cert, key
+
+
+def close_running():
+    try:
+        pid = int(open(PIDFILE).read())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            if b"deaddrop" in f.read():
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(30):
+                    if not os.path.exists(f"/proc/{pid}"):
+                        break
+                    time.sleep(0.1)
+                return True
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        pass
+    return False
+
+
+def cmd_open(args):
+    if not args:
+        die("say which service: deaddrop open SERVICE [NAME ...] [file:FILENAME ...]")
+    service = args[0]
+    target(service)
+    items = list(dict.fromkeys(parse_item(a) for a in args[1:])) or existing(service)
+    if not items:
+        die(f"{service} has no credentials yet; list the names it needs")
+    close_running()
+    addr = my_address()
+    cert, key = certificate(addr)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    drop = Drop(service, items, secrets.token_urlsafe(18))
+    Handler.drop = drop
+    try:
+        httpd = Server(("0.0.0.0", PORT), Handler)
+    except OSError:
+        httpd = Server(("0.0.0.0", 0), Handler)
+    httpd.ctx = ctx
+    port = httpd.server_address[1]
+    names = ", ".join(n if k == "value" else f"file {n}" for k, n in items)
+    print(f"Dead Drop is open for {OPEN_MINUTES} minutes for {service}: {names}\n\n"
+          f"Give the person this link. Their browser will warn about the certificate once; that is expected.\n\n"
+          f"    https://{addr}:{port}/{drop.token}/\n\n"
+          f"It closes by itself once everything is saved. Check afterwards with: deaddrop status {service}")
+    sys.stdout.flush()
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    with open(PIDFILE, "w") as f:
+        f.write(str(os.getpid()))
+    signal.signal(signal.SIGTERM, lambda *a: drop.closing.set())
+    syslog.syslog(f"page opened for {service} ({len(items)} items) by {caller() or 'root'}")
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    while not drop.closing.wait(5):
+        if time.time() > drop.deadline:
+            break
+    time.sleep(1)  # let the last reply reach the browser
+    httpd.shutdown()
+    try:
+        os.unlink(PIDFILE)
+    except FileNotFoundError:
+        pass
+    syslog.syslog(f"page closed for {service}; saved {len(drop.saved)} of {len(items)}")
+    os._exit(0)
+
+
+def cmd_status(args):
+    if args:
+        target(args[0])
+        services = [args[0]]
+    else:
+        services = sorted(s for s in os.listdir("/etc") if SERVICE_RE.match(s) and existing(s))
+    for s in services:
+        items = existing(s)
+        values = ", ".join(n for k, n in items if k == "value") or "none"
+        files = ", ".join(n for k, n in items if k == "file")
+        print(f"{s}: set: {values}" + (f"; files: {files}" if files else ""))
+    if not services:
+        print("no credentials have been saved on this machine")
+    running = os.path.exists(PIDFILE) and os.path.exists(f"/proc/{open(PIDFILE).read().strip() or 0}")
+    print("page: open" if running else "page: closed")
+
+
+def cmd_remove(args):
+    if caller():
+        die("removing a credential is done by root directly, not through sudo")
+    if len(args) != 2:
+        die("usage: deaddrop remove SERVICE NAME|file:FILENAME")
+    d, group, gid = target(args[0])
+    kind, name = parse_item(args[1])
+    if kind == "file":
+        try:
+            os.unlink(os.path.join(d, "files", name))
+        except FileNotFoundError:
+            die(f"{args[0]} has no file {name}", 1)
+    else:
+        lines = env_lines(d)
+        keep = [l for l in lines if not l.startswith(name + "=")]
+        if len(keep) == len(lines):
+            die(f"{args[0]} has no {name}", 1)
+        write_atomic(env_path(d), ("\n".join(keep) + "\n" if keep else "").encode("utf-8", "surrogateescape"), gid, group)
+    syslog.syslog(f"removed {args[0]}/{args[1]}")
+    print(f"removed {args[1]} from {args[0]}")
+
+
+def main(argv):
+    cmd = argv[0] if argv else "help"
+    if cmd in ("open", "status", "close", "remove") and os.geteuid() != 0:
+        os.execv("/usr/bin/sudo", ["sudo", "-n", SELF] + argv)
+    syslog.openlog("deaddrop", facility=syslog.LOG_AUTH)
+    os.umask(0o077)
+    if cmd == "open":
+        cmd_open(argv[1:])
+    elif cmd == "status":
+        cmd_status(argv[1:])
+    elif cmd == "close":
+        print("closed" if close_running() else "no page was open")
+    elif cmd == "remove":
+        cmd_remove(argv[1:])
+    else:
+        print(__doc__.strip())
+        return 0 if cmd in ("help", "-h", "--help") else 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
