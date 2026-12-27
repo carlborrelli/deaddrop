@@ -143,7 +143,14 @@ class H(BaseHTTPRequestHandler):
     def api_request(self, c):
         try:
             d = json.loads(self.body())
-            added = common.request_names(c, d.get("service"), list(d.get("names") or []), d.get("container"), self.client(), self.client())
+            # A request can only be for the container it comes from; it cannot name another one.
+            mine = common.guess_container(c, "", self.client())
+            row = c.execute("SELECT container FROM services WHERE name=?", (d.get("service"),)).fetchone()
+            if d.get("container") and d["container"] != mine:
+                raise ValueError("a request cannot choose a container; it applies to the one it comes from")
+            if row and row["container"] and row["container"] != mine:
+                raise ValueError("that service belongs to another container")
+            added = common.request_names(c, d.get("service"), list(d.get("names") or []), None, self.client(), self.client())
             target = c.execute("SELECT container FROM services WHERE name=?", (d["service"],)).fetchone()["container"]
         except (ValueError, TypeError, AttributeError) as e:
             return self.api(400, {"error": str(e)})
