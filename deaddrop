@@ -100,7 +100,7 @@ def env_lines(d):
     try:
         with open(env_path(d), "rb") as f:
             return f.read().decode("utf-8", "surrogateescape").splitlines()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return []
 
 
